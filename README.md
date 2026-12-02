@@ -53,6 +53,29 @@ curl --fail http://127.0.0.1:18303/api/auth/login \
 
 模拟样本来自 12 个批次，每批 15 个纸板样块。用默认组件数核验整批隔离，打乱样块次序后比较预测，复制测量列核查秩不足，提交零容量或超出批次总量的容量核对份数。
 
+## 模型换版与拼批治理
+
+两个已获批的模型版本只在**同一组留出样块**上比较：封面缝隙 `holdout_gap_mae_mm` 与合页回弹 `holdout_rebound_mae_deg` 两项平均绝对误差**都严格下降**才换版，任一持平或变差都保留旧版（`retain`）。
+
+留出资格按拼批谱系判定。拼批记录表示两个纸板批同源，且可以串联（A~B、B~C 推出 A~C），领域层用并查集维护传递闭包（`src/domain/lineage.py`）。一块留出样块所在批的**任一同源批**进入过任一版的拟合批，即失去留出资格；评比在两版留出集合的交集上进行（`src/domain/panel.py`）。晚到的拼批记录把留出批连到拟合批时，整组样块退出评比；干净样块不足六块时整次评比挂起（`suspended`），不允许换版。
+
+所有治理写操作共用一个事务级咨询锁（`pg_advisory_xact_lock`），拼批入账与班次领单因此按提交先后串行：拼批先入账，领单就按重评后的成绩发单。
+
+| 端点 | 角色 | 作用 |
+|---|---|---|
+| `POST /api/governance/lot-links` | analyst | 登记一条拼批（去重、规范化为无向对） |
+| `GET /api/governance/lot-links`、`GET /api/governance/lineage` | 登录用户 | 查看拼批记录与同源分组闭包 |
+| `POST /api/governance/versions` | reviewer | 用一个**已批准** run 注册模型版本（固化拟合批与留出表） |
+| `GET /api/governance/versions`、`GET /api/governance/versions/current` | 登录用户 | 列出版本、查看当前服役版本 |
+| `POST /api/governance/versions/{label}/set-current` | reviewer | 仅在尚无服役版本时设定基线版本；之后换版必须走 promote |
+| `GET /api/governance/versions/{label}/comparison` | 登录用户 | 在共享留出面板上重评候选版本（含退出与挂起明细） |
+| `POST /api/governance/versions/{label}/promote` | reviewer | 重评且两项 MAE 都下降时，原子切换当前版本 |
+| `POST /api/governance/production-orders` | analyst | 班次领单；按 `shift_key` 幂等，固化当前版本与原成绩快照 |
+| `GET /api/governance/production-orders/{shift_key}` | 登录用户 | 回读已领单班次的原单与原成绩 |
+
+已领单的班次照原单换版：订单保存所基于的版本、run 与成绩快照，后续版本提升不改动既有订单；重复领取同一 `shift_key` 返回原单（`replayed=true`）。新领单在同一锁内按最新拼批谱系重检当前版本的留出面板，`panel_status` 记录 `promote`/`retain`/`suspended`。领域规则由 `tests/` 下的 pytest 覆盖（不依赖数据库）。
+
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
